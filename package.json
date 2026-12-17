@@ -1,0 +1,13 @@
+{
+  "name": "fairshare",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "FairShare — split what you actually consumed.",
+  "scripts": {
+    "start": "node server.mjs",
+    "dev": "node --watch server.mjs",
+    "test": "node --test"
+  },
+  "engines": { "node": ">=24" }
+}
