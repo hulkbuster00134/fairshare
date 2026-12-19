@@ -1,6 +1,8 @@
 # Configure receipt OCR
 
-FairShare invokes the `tesseract` executable directly. PDF input also requires the Poppler `pdftoppm` command. The adapter accepts JPG, PNG, and PDF up to the upload limit; PDFs are rasterized at 250 dpi for the first 10 pages. OCR output is a draft: review every field and amount before publishing.
+FairShare invokes the `tesseract` executable directly and uses `sharp` for image orientation, preprocessing, and item-name crops. PDF input also requires the Poppler `pdftoppm` command. JPG, JPEG, PNG, and PDF are accepted; PDFs are rasterized at 250 dpi for the first 10 pages. OCR starts after upload and opens an editable draft. Review each value and the original receipt before publishing.
+
+The parser uses Tesseract TSV word positions and confidence scores to recognize item-table columns, including rows printed as `quantity rate amount` without `x` or `=` separators. For weak table extraction it retries with automatic page segmentation; item names are re-read from enlarged, normalized row crops. Low-confidence or incomplete rows are highlighted and must be reviewed before publication. Taxes, charges, and discounts remain separate bill rows and are included in integer-paise reconciliation only once.
 
 ## Windows
 

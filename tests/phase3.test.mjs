@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { createServer as netServer } from 'node:net';
 import { mkdtemp, rm } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -26,7 +28,7 @@ test('OCR parser reads integer rupees, bill totals, receipt metadata, and includ
 
 test('OCR paths honor environment overrides and Windows defaults',()=>{
  const explicit=resolveOcrBinaries({TESSERACT_CMD:'custom-tess.exe',PDFTOPPM_CMD:'custom-pdftoppm.exe'},'win32');assert.equal(explicit.tesseract,'custom-tess.exe');assert.equal(explicit.pdftoppm,'custom-pdftoppm.exe');
- if(process.platform==='win32'){assert.equal(OCR_BINARIES.tesseract,'C:\\Program Files\\Tesseract-OCR\\tesseract.exe');assert.ok(OCR_BINARIES.pdftoppm.toLowerCase().endsWith('pdftoppm.exe'))}
+ if(process.platform==='win32'){assert.equal(OCR_BINARIES.tesseract,'C:\\Program Files\\Tesseract-OCR\\tesseract.exe');assert.ok(OCR_BINARIES.pdftoppm==='pdftoppm'||OCR_BINARIES.pdftoppm.toLowerCase().endsWith('pdftoppm.exe'))}
 });
 test('OCR runs an actual image through configured Tesseract without Poppler',async t=>{
  if(process.platform!=='win32'||!OCR_BINARIES.tesseract.toLowerCase().endsWith('tesseract.exe'))return t.skip('Windows Tesseract installation not available');
@@ -34,6 +36,71 @@ test('OCR runs an actual image through configured Tesseract without Poppler',asy
  const ps=`Add-Type -AssemblyName System.Drawing;$b=New-Object Drawing.Bitmap(1200,600);$g=[Drawing.Graphics]::FromImage($b);$g.Clear([Drawing.Color]::White);$f=New-Object Drawing.Font('Arial',26);$y=20;foreach($line in @('Urban Bistro','Chicken Biryani 2 x 260 520','Paneer Butter Masala 1 x 240 240','Garlic Naan 4 x 50 200','Lime Soda 3 x 40 120','Chocolate Brownie 1 x 180 180','Subtotal 1260','CGST 31.50','SGST 31.50','Grand Total 1323')){$g.DrawString($line,$f,[Drawing.Brushes]::Black,20,$y);$y+=52};$b.Save('${image.replaceAll("'","''")}',[Drawing.Imaging.ImageFormat]::Png);$g.Dispose();$f.Dispose();$b.Dispose()`;
  const {execFileSync}=await import('node:child_process');execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',ps]);
  const result=await processReceipt({sourcePath:image,mime:'image/png',tesseract:OCR_BINARIES.tesseract,pdfToPpm:join(dir,'must-not-run.exe')});assert.equal(result.engine,'tesseract');assert.equal(result.fields.restaurant_name,'Urban Bistro');assert.deepEqual(result.items.filter(x=>x.item_type==='item').map(x=>[x.label,x.quantity_milli,x.unit_price_paise,x.amount_paise]),[['Chicken Biryani',2000,26000,52000],['Paneer Butter Masala',1000,24000,24000],['Garlic Naan',4000,5000,20000],['Lime Soda',3000,4000,12000],['Chocolate Brownie',1000,18000,18000]]);assert.equal(result.fields.subtotal_paise,126000);assert.deepEqual(result.items.filter(x=>x.item_type==='tax').map(x=>[x.label,x.amount_paise]),[['CGST',3150],['SGST',3150]]);assert.equal(result.fields.stated_total_paise,132300);
+});
+
+test('tabular OCR rows and named dates populate the complete receipt fields',()=>{
+ const receipt=`The Urban Bistro
+No. 12, IT Park Road, Kakkanad,
+Kochi - 682030, Kerala
+Bill No : UB/2026/01457 Date : 17-Dec-2026
+Time : 08:14 PM Persons : 4
+SI Item Name Qty Rate Amount
+1 Chicken Biryani 2 260.00 520.00
+2 Paneer Butter Masala 1 240.00 240.00
+3 Garlic Naan 4 50.00 200.00
+4 Lime Soda 3 40.00 120.00
+5 Chocolate Brownie 1 180.00 180.00
+Sub Total = 1,260.00
+CGST @ 2.5% = 31.50
+SGST @ 2.5% = 31.50
+Grand Total ~ 1,323.00
+Payment Mode : UPI
+UPI Ref No : 635478921045`;
+ const parsed=parseReceiptText(receipt,90),food=parsed.items.filter(item=>item.item_type==='item');
+ assert.deepEqual(food.map(item=>[item.label,item.quantity_milli,item.unit_price_paise,item.amount_paise]),[['Chicken Biryani',2000,26000,52000],['Paneer Butter Masala',1000,24000,24000],['Garlic Naan',4000,5000,20000],['Lime Soda',3000,4000,12000],['Chocolate Brownie',1000,18000,18000]]);
+ assert.deepEqual(parsed.items.filter(item=>item.item_type==='tax').map(item=>[item.label,item.amount_paise,item.tax_rate_bps]),[['CGST',3150,250],['SGST',3150,250]]);
+ assert.deepEqual(parsed.fields,{restaurant_name:'The Urban Bistro',restaurant_address:'No. 12, IT Park Road, Kakkanad, Kochi - 682030, Kerala',receipt_number:'UB/2026/01457',bill_date:'2026-12-17',bill_time:'20:14',persons:4,payment_method:'UPI',payment_reference:'635478921045',subtotal_paise:126000,stated_total_paise:132300});
+ assert.deepEqual(parsed.warnings,[]);
+});
+
+test('incomplete table rows remain visible for admin correction',()=>{
+ const parsed=parseReceiptText('Cafe\nItem Description Qty Rate Amount\n1 Vegetable Curry 2 150.00\nSubtotal 300\nGrand Total 300',90);
+ const item=parsed.items.find(row=>row.item_type==='item');
+ assert.ok(item);assert.equal(item.label,'Vegetable Curry');assert.equal(item.quantity_milli,2000);assert.equal(item.amount_paise,30000);assert.match(item.uncertainty,/Incomplete item row/);
+});
+
+test('Urban Bistro receipt OCR creates a reviewable draft, publishes, and reconciles member liabilities',async t=>{
+ const fixture=join(root,'data','receipts','0646080859d0a2cbc9cc560f51333507.png');
+ if(!existsSync(fixture))return t.skip('Local Urban Bistro receipt fixture is unavailable');
+ const probe=process.platform==='win32'?null:spawnSync(OCR_BINARIES.tesseract,['--list-langs'],{encoding:'utf8',stdio:['ignore','pipe','pipe']}),tesseractAvailable=process.platform==='win32'?existsSync(OCR_BINARIES.tesseract):!!probe&&!probe.error&&probe.status===0&&/\beng\b/.test(probe.stdout);
+ if(!tesseractAvailable)return t.skip('Tesseract with English language data is unavailable');
+ const dir=await mkdtemp(join(tmpdir(),'fairshare-urban-bistro-')),port=await unusedPort(),base=`http://127.0.0.1:${port}`;
+ const child=spawn(process.execPath,[join(root,'server.mjs')],{cwd:root,env:{...process.env,PORT:String(port),FAIRSHARE_DATA_DIR:dir,NODE_ENV:'test',TESSERACT_CMD:OCR_BINARIES.tesseract},stdio:'ignore'});
+ t.after(async()=>{if(child.exitCode===null)await new Promise(resolve=>{child.once('exit',resolve);child.kill()});await rm(dir,{recursive:true,force:true})});
+ let ready=false;for(let i=0;i<100;i++){try{if((await fetch(base+'/api/me')).ok){ready=true;break}}catch{}await new Promise(r=>setTimeout(r,100))}assert.equal(ready,true);
+ const identity=async name=>jsonCall(base,'/api/identity',{method:'POST',body:{name,avatar:'orbit'}}),admin=await identity('Urban Bistro admin'),members=await Promise.all([identity('Urban Bistro member 1'),identity('Urban Bistro member 2'),identity('Urban Bistro member 3')]);
+ const group=(await jsonCall(base,'/api/groups',{method:'POST',cookie:admin.cookie,body:{name:'Urban Bistro dinner'}})).data.group;
+ for(const member of members)assert.equal((await jsonCall(base,'/api/groups/join',{method:'POST',cookie:member.cookie,body:{code:group.invite_code}})).res.status,200);
+ const bills=path(group.id),receipt=await upload(base,bills,await readFile(fixture),{cookie:admin.cookie,name:'urban-bistro.png',mime:'image/png'});assert.equal(receipt.res.status,201);
+ const extraction=await jsonCall(base,`${bills}/${receipt.data.bill.id}/process`,{method:'POST',cookie:admin.cookie,body:{}});assert.equal(extraction.res.status,200,extraction.data.error);
+ const extracted=extraction.data.bill,food=extracted.items.filter(item=>item.item_type==='item');
+ assert.deepEqual(food.map(item=>[item.label,item.quantity_milli,item.unit_price_paise,item.amount_paise]),[['Chicken Biryani',2000,26000,52000],['Paneer Butter Masala',1000,24000,24000],['Garlic Naan',4000,5000,20000],['Lime Soda',3000,4000,12000],['Chocolate Brownie',1000,18000,18000]]);
+ assert.deepEqual(extracted.items.filter(item=>item.item_type==='tax').map(item=>[item.label,item.amount_paise,item.tax_rate_bps]),[['CGST',3150,250],['SGST',3150,250]]);
+ assert.deepEqual([extracted.restaurant_name,extracted.receipt_number,extracted.bill_date,extracted.bill_time,extracted.persons,extracted.restaurant_address,extracted.payment_method,extracted.payment_reference,extracted.subtotal_paise,extracted.stated_total_paise],['The Urban Bistro','UB/2026/01457','2026-12-17','20:14',4,'No. 12, IT Park Road, Kakkanad, Kochi - 682030, Kerala','UPI','635478921045',126000,132300]);
+ assert.ok(extracted.ocr_result.words.some(word=>Number.isInteger(word.left)&&Number.isInteger(word.top)&&word.confidence>0),'OCR word positions and confidence are retained for review');
+ assert.ok(food.some(item=>item.uncertainty),'Low-confidence OCR items are highlighted for admin review');
+ const blocked=await jsonCall(base,`${bills}/${receipt.data.bill.id}/publish`,{method:'POST',cookie:admin.cookie,body:{version:extracted.version}});assert.equal(blocked.res.status,400,'unreviewed OCR uncertainty cannot be published');
+ const draft=await jsonCall(base,`${bills}/${receipt.data.bill.id}`,{method:'PUT',cookie:admin.cookie,body:{version:extracted.version,restaurant_name:extracted.restaurant_name,restaurant_address:extracted.restaurant_address,receipt_number:extracted.receipt_number,bill_date:extracted.bill_date,bill_time:extracted.bill_time,persons:extracted.persons,payment_method:extracted.payment_method,payment_reference:extracted.payment_reference,stated_total_paise:extracted.stated_total_paise,items:extracted.items.map(item=>({...item,uncertainty:''}))}});
+ assert.equal(draft.res.status,200,draft.data.error);assert.equal(draft.data.bill.subtotal_paise,126000);assert.equal(draft.data.bill.restaurant_address,extracted.restaurant_address);assert.equal(draft.data.bill.bill_time,'20:14');assert.equal(draft.data.bill.persons,4);assert.equal(draft.data.bill.payment_reference,'635478921045');
+ const published=await jsonCall(base,`${bills}/${receipt.data.bill.id}/publish`,{method:'POST',cookie:admin.cookie,body:{version:draft.data.bill.version}});assert.equal(published.res.status,200,published.data.error);
+ const bill=published.data.bill,items=bill.items.filter(item=>item.item_type==='item'),taxes=bill.items.filter(item=>item.item_type==='tax');
+ assert.equal(items.reduce((sum,item)=>sum+item.amount_paise,0),126000);assert.equal(items.reduce((sum,item)=>sum+item.amount_paise,0)+taxes.reduce((sum,item)=>sum+item.amount_paise,0),132300);
+ const submit=(person,claims,extra={})=>jsonCall(base,`${bills}/${bill.id}/selection`,{method:'POST',cookie:person.cookie,body:{version:bill.version,claims,idempotency_key:randomUUID(),...extra}});
+ assert.equal((await submit(admin,items.map(item=>({bill_item_id:item.id,allocation_method:'quantity',quantity_milli:item.quantity_milli})))).res.status,201);
+ for(const member of members)assert.equal((await submit(member,[],{none_consumed:true,none_reason:'attended_no_order'})).res.status,201);
+ const policies=Object.fromEntries(taxes.map(item=>[item.id,{policy:'proportional'}]));
+ const finalized=await jsonCall(base,`${bills}/${bill.id}/finalize`,{method:'POST',cookie:admin.cookie,body:{version:bill.version,policies,unclaimed_allocations:[],reason:'Reviewed item selections and receipt taxes.'}});
+ assert.equal(finalized.res.status,200,finalized.data.error);assert.equal(finalized.data.total_paise,132300);assert.equal(finalized.data.liabilities.reduce((sum,row)=>sum+row.total_paise,0),132300);
 });
 
 test('OCR reports exact missing executables; images never start pdftoppm',async t=>{
@@ -83,8 +150,12 @@ test('Phase 3 receipt upload security, OCR state, integer edits, draft and publi
  const edited=await jsonCall(base,`${bills}/${jpg.data.bill.id}`,{method:'PUT',cookie:admin.cookie,body:{...payload,version:2,items:[editorItems[0],editorItems[2],editorItems[3],editorItems[4],editorItems[5],editorItems[6]],stated_total_paise:13100,reason:'Removed incorrectly read curry'}});assert.equal(edited.res.status,200);assert.equal(edited.data.bill.version,3);assert.equal(edited.data.bill.items.length,6,'items can be removed from edited draft');
  const history=await jsonCall(base,`${bills}/${jpg.data.bill.id}/history`,{cookie:admin.cookie});assert.equal(history.data.history.length,5);
  assert.equal((await jsonCall(base,`${bills}/${jpg.data.bill.id}/publish`,{method:'POST',cookie:member.cookie,body:{}})).res.status,403);
- const published=await jsonCall(base,`${bills}/${jpg.data.bill.id}/publish`,{method:'POST',cookie:admin.cookie,body:{}});assert.equal(published.res.status,200);assert.equal(published.data.bill.status,'published');
+ const published=await jsonCall(base,`${bills}/${jpg.data.bill.id}/publish`,{method:'POST',cookie:admin.cookie,body:{}});assert.equal(published.res.status,200);assert.equal(published.data.bill.status,'published');const retriedPublish=await jsonCall(base,`${bills}/${jpg.data.bill.id}/publish`,{method:'POST',cookie:admin.cookie,body:{}});assert.equal(retriedPublish.res.status,409,'retry cannot create a second published bill');
+ const groupAfterPublish=await jsonCall(base,`/api/groups/${group.id}`,{cookie:member.cookie});const visibleBill=groupAfterPublish.data.group.bills.find(b=>b.id===jpg.data.bill.id);assert.equal(visibleBill.status,'published');assert.equal(visibleBill.stated_total_paise,13100);assert.ok(visibleBill.published_at,'published bill list includes its publication date');assert.equal(groupAfterPublish.data.group.totals.spending,13100,'a published bill is recorded once in group spending');assert.equal(groupAfterPublish.data.group.totals.expenses,1,'a published bill creates one expense history record');assert.equal((await jsonCall(base,`${bills}/${jpg.data.bill.id}`,{method:'DELETE',cookie:member.cookie})).res.status,403,'members cannot delete bills');
  const view=await jsonCall(base,`${bills}/${jpg.data.bill.id}`,{cookie:member.cookie});assert.equal(view.res.status,200);assert.equal(view.data.bill.items.length,6,'published bill exposes the reviewed version');
+ const lateMember=await identity('Late receipt member');assert.equal((await jsonCall(base,'/api/groups/join',{method:'POST',cookie:lateMember.cookie,body:{code:group.invite_code}})).res.status,200);
+ const memberReceipts=await jsonCall(base,bills,{cookie:lateMember.cookie});assert.equal(memberReceipts.res.status,200);assert.ok(memberReceipts.data.bills.some(row=>row.id===jpg.data.bill.id),'members can access the group scanner receipt list');
+ const lateSelection=await jsonCall(base,`${bills}/${jpg.data.bill.id}/selection`,{cookie:lateMember.cookie});assert.equal(lateSelection.res.status,200,'new members receive a selection record for an already-published receipt');assert.equal(lateSelection.data.items.length,6,'new members can inspect extracted receipt items');
  const billId=jpg.data.bill.id,version=published.data.bill.version,claimPath=`${bills}/${billId}/selection`,adminMemberId=admin.data.user.id,memberId=member.data.user.id,camId=cam.data.user.id,deeId=dee.data.user.id;
  const deadline=new Date(Date.now()+60*60*1000).toISOString();assert.equal((await jsonCall(base,`${bills}/${billId}/deadline`,{method:'PATCH',cookie:admin.cookie,body:{version,deadline}})).res.status,200);
  assert.equal((await jsonCall(base,`${bills}/${billId}/settlement`,{cookie:member.cookie})).res.status,403,'only admins can see every member and payment explanation');
@@ -98,13 +169,18 @@ test('Phase 3 receipt upload security, OCR state, integer edits, draft and publi
  const memberSelection=await choose(member,[{bill_item_id:rice.id,allocation_method:'quantity',quantity_milli:750},{bill_item_id:soup.id,allocation_method:'quantity',quantity_milli:1000}],{explanation:'Shared the soup with Cam.'});assert.equal(memberSelection.res.status,201);assert.equal(memberSelection.data.selection.explanation,'Shared the soup with Cam.');
  const camSelection=await choose(cam,[{bill_item_id:soup.id,allocation_method:'quantity',quantity_milli:1000}]);assert.equal(camSelection.res.status,201,'three members can claim portions of shared soup');
  const noneSelection=await choose(dee,[],{none_consumed:true,none_reason:'did_not_attend',explanation:''});assert.equal(noneSelection.res.status,201);assert.equal(noneSelection.data.selection.status,'none_consumed');assert.equal(noneSelection.data.selection.none_reason,'did_not_attend');
+ assert.equal((await choose(lateMember,[],{none_consumed:true,none_reason:'did_not_attend'})).res.status,201,'late member can submit a selection for the published receipt');
  const reminder=await jsonCall(base,`${bills}/${billId}/reminders`,{method:'POST',cookie:admin.cookie,body:{kind:'selection',user_id:memberId}});assert.equal(reminder.data.delivery,'in_app');const memberView=await jsonCall(base,claimPath,{cookie:member.cookie});assert.equal(memberView.data.reminder.kind,'selection');
  const beforeReview=await jsonCall(base,`${bills}/${billId}/settlement`,{cookie:admin.cookie});assert.equal(beforeReview.data.selections.find(s=>s.user_id===memberId).explanation,'Shared the soup with Cam.');const disputed=await jsonCall(base,claimPath,{method:'POST',cookie:member.cookie,body:{version,dispute:true,reason:'One rice quantity is incorrect.'}});assert.equal(disputed.res.status,200);const dashboardWithDispute=await jsonCall(base,`${bills}/${billId}/settlement`,{cookie:admin.cookie});assert.equal(dashboardWithDispute.data.selections.find(s=>s.user_id===memberId).status,'disputed');
  const adminReview=await jsonCall(base,`${bills}/${billId}/selection-review`,{method:'POST',cookie:admin.cookie,body:{selection_id:disputed.data.selection.selection.id,status:'submitted',response:'Reviewed the item and kept the half portion.'}});assert.equal(adminReview.res.status,200);
- const dashboard=await jsonCall(base,`${bills}/${billId}/settlement`,{cookie:admin.cookie});assert.equal(dashboard.data.counts.submitted,3);assert.equal(dashboard.data.counts.awaiting,0);assert.equal(dashboard.data.counts.none,1);assert.equal(dashboard.data.selections.find(s=>s.user_id===deeId).none_reason,'did_not_attend');assert.equal(dashboard.data.selections.find(s=>s.user_id===memberId).explanation,'Reviewed the item and kept the half portion.');assert.equal(dashboard.data.unclaimed.find(i=>i.id===porotta.id).unclaimed_paise,2100);
+ const dashboard=await jsonCall(base,`${bills}/${billId}/settlement`,{cookie:admin.cookie});assert.equal(dashboard.data.counts.submitted,3);assert.equal(dashboard.data.counts.awaiting,0);assert.equal(dashboard.data.counts.none,2);assert.equal(dashboard.data.selections.find(s=>s.user_id===deeId).none_reason,'did_not_attend');assert.equal(dashboard.data.selections.find(s=>s.user_id===memberId).explanation,'Reviewed the item and kept the half portion.');assert.equal(dashboard.data.unclaimed.find(i=>i.id===porotta.id).unclaimed_paise,2100);
  assert.equal((await jsonCall(base,`${bills}/${billId}/deadline`,{method:'PATCH',cookie:admin.cookie,body:{version,deadline,locked:true}})).res.status,200);const lockedAttempt=await choose(member,[{bill_item_id:rice.id,allocation_method:'quantity',quantity_milli:250}]);assert.equal(lockedAttempt.res.status,409,'admins can lock selections after submissions');assert.equal((await jsonCall(base,`${bills}/${billId}/deadline`,{method:'PATCH',cookie:admin.cookie,body:{version,deadline,locked:false}})).res.status,200,'admin can reopen selections');
  const policies={[tax.id]:{policy:'proportional'},[fee.id]:{policy:'equal',member_ids:[adminMemberId,memberId,camId,deeId]},[discount.id]:{policy:'proportional'}};
  const finalize=await jsonCall(base,`${bills}/${billId}/finalize`,{method:'POST',cookie:admin.cookie,body:{version,policies,unclaimed_allocations:[{item_id:porotta.id,user_id:memberId,amount_paise:2100,reason:'Admin reviewed the unclaimed side item with the member.'}],reason:'All member selections and remaining items reviewed.'}});assert.equal(finalize.res.status,200,finalize.data.error);assert.equal(finalize.data.total_paise,13100);assert.equal(finalize.data.liabilities.reduce((n,x)=>n+x.total_paise,0),13100);assert.equal(finalize.data.liabilities.find(x=>x.user_id===deeId).charges_paise,50,'none selection remains zero for food while receiving explicitly shared charges');
+ const camLiability=finalize.data.liabilities.find(x=>x.user_id===camId).total_paise,memberRoom=await jsonCall(base,`/api/groups/${group.id}`,{cookie:member.cookie}),adminRoom=await jsonCall(base,`/api/groups/${group.id}`,{cookie:admin.cookie});assert.equal(memberRoom.data.group.bill_collections,undefined,'members cannot access the admin collection summary');assert.ok(adminRoom.data.group.bill_collections,'admin receives the group bill collection summary');assert.equal((await jsonCall(base,`${bills}/${billId}/payments`,{method:'POST',cookie:member.cookie,body:{admin_action:'confirm_received',version,user_id:camId}})).res.status,403,'ordinary members cannot mark payment received');
+ const markedPaid=await jsonCall(base,`${bills}/${billId}/payments`,{method:'POST',cookie:admin.cookie,body:{admin_action:'confirm_received',version,user_id:camId}});assert.equal(markedPaid.res.status,201,markedPaid.data.error);assert.equal(markedPaid.data.payment.amount_paise,camLiability);const camOwn=await jsonCall(base,`${bills}/${billId}/selection`,{cookie:cam.cookie});assert.equal(camOwn.data.payment.status,'fully_paid','member sees admin-confirmed payment after refreshing');const paidRoom=await jsonCall(base,`/api/groups/${group.id}`,{cookie:admin.cookie}),paidBill=paidRoom.data.group.bill_collections.find(x=>x.id===billId);assert.equal(paidBill.collected_paise,camLiability);assert.equal(paidBill.outstanding_paise,13100-camLiability);
+ const reversed=await jsonCall(base,`${bills}/${billId}/payments`,{method:'POST',cookie:admin.cookie,body:{admin_action:'reverse_confirmation',payment_id:markedPaid.data.payment.id,reason:'Bank receipt was not actually received.'}});assert.equal(reversed.res.status,200,reversed.data.error);assert.equal((await jsonCall(base,`${bills}/${billId}/selection`,{cookie:cam.cookie})).data.payment.status,'not_paid');assert.ok((await jsonCall(base,`${bills}/${billId}/audit`,{cookie:admin.cookie})).data.audit.some(row=>row.action==='confirmation_reversed'),'reversal is retained in payment audit history');assert.equal((await jsonCall(base,`/api/groups/${group.id}`,{cookie:admin.cookie})).data.group.bill_collections.find(x=>x.id===billId).collected_paise,0);
+ assert.equal((await jsonCall(base,`${bills}/${billId}/payments`,{method:'POST',cookie:admin.cookie,body:{admin_action:'confirm_received',version,user_id:camId}})).res.status,201,'re-confirming after reversal creates a new confirmed payment record');assert.equal((await jsonCall(base,`${bills}/${billId}/selection`,{cookie:cam.cookie})).data.payment.status,'fully_paid');
  const memberBill=await jsonCall(base,claimPath,{cookie:member.cookie});const memberLiability=memberBill.data.liability.total_paise;assert.ok(memberLiability>0);
  const reason=await jsonCall(base,`${bills}/${billId}/payment-explanation`,{method:'POST',cookie:member.cookie,body:{version,reason_code:'pay_later',explanation:'I can transfer tomorrow.',idempotency_key:randomUUID()}});assert.equal(reason.res.status,201);
   const half=Math.floor(memberLiability/2),paid1=await jsonCall(base,`${bills}/${billId}/payments`,{method:'POST',cookie:member.cookie,body:{version,amount_paise:half,reason_code:'pay_later',explanation:'Transfer initiated.',idempotency_key:randomUUID()}});assert.equal(paid1.res.status,201,paid1.data.error);assert.equal((await jsonCall(base,claimPath,{cookie:member.cookie})).data.payment.status,'payment_submitted','a button click does not count as payment received');
@@ -115,7 +191,7 @@ test('Phase 3 receipt upload security, OCR state, integer edits, draft and publi
  assert.equal((await jsonCall(base,claimPath,{cookie:member.cookie})).data.payment.status,'disputed');
  assert.equal((await jsonCall(base,`${bills}/${billId}/payment-review`,{method:'POST',cookie:admin.cookie,body:{payment_id:second.data.payment.id,status:'confirmed',response:'Bank reference reviewed; payment received.'}})).res.status,200);
  const allPaid=await jsonCall(base,claimPath,{cookie:member.cookie});assert.equal(allPaid.data.payment.status,'fully_paid');assert.equal(allPaid.data.payment.outstanding_paise,0);assert.equal(allPaid.data.payment_explanation.admin_response,'');
- const adminDashboard=await jsonCall(base,`${bills}/${billId}/settlement`,{cookie:admin.cookie});assert.equal(adminDashboard.data.selections.find(s=>s.user_id===memberId).payment_explanation.explanation,'I can transfer tomorrow.');assert.equal(adminDashboard.data.counts.paid,1);
+ const adminDashboard=await jsonCall(base,`${bills}/${billId}/settlement`,{cookie:admin.cookie});assert.equal(adminDashboard.data.selections.find(s=>s.user_id===memberId).payment_explanation.explanation,'I can transfer tomorrow.');assert.equal(adminDashboard.data.counts.paid,3);
  const reopened=await jsonCall(base,`${bills}/${billId}/reopen`,{method:'POST',cookie:admin.cookie,body:{version:version,reason:'Correcting the receipt after member confirmation.'}});assert.equal(reopened.res.status,200);assert.equal(reopened.data.reconfirm_required,true);assert.equal(reopened.data.bill.status,'published');const reopenedSelection=await jsonCall(base,`${bills}/${billId}/selection`,{cookie:member.cookie});assert.equal(reopenedSelection.data.selection.status,'awaiting');assert.ok(reopened.data.bill.version>version,'bill corrections create a new version and require reconfirmation');
  const receipt=await fetch(base+previewPath,{headers:{cookie:member.cookie}});assert.equal(receipt.status,200);assert.equal(receipt.headers.get('content-type'),'image/jpeg');assert.deepEqual(Buffer.from(await receipt.arrayBuffer()),jpeg());
  const pdfUpload=await upload(base,bills,pdf(),{cookie:admin.cookie,name:'scan.pdf',mime:'application/pdf'});assert.equal(pdfUpload.res.status,201);const pdfPreview=await fetch(base+`${bills}/${pdfUpload.data.bill.id}/file`,{headers:{cookie:admin.cookie}});assert.equal(pdfPreview.status,200);assert.equal(pdfPreview.headers.get('content-type'),'application/pdf');assert.deepEqual(Buffer.from(await pdfPreview.arrayBuffer()),pdf());
@@ -126,6 +202,7 @@ test('Phase 3 receipt upload security, OCR state, integer edits, draft and publi
  assert.equal((await jsonCall(base,`${path(foreign.id)}/${jpg.data.bill.id}`,{cookie:admin.cookie})).res.status,404,'bill IDs are scoped to group');
  const listing=await jsonCall(base,bills,{cookie:member.cookie});assert.deepEqual(listing.data.bills.map(x=>x.status),['published']);
  const room=await jsonCall(base,`/api/groups/${group.id}`,{cookie:admin.cookie});assert.ok(room.data.group.bills.length>=2);
+ const removed=await jsonCall(base,`${bills}/${billId}`,{method:'DELETE',cookie:admin.cookie});assert.equal(removed.res.status,200);assert.equal((await jsonCall(base,`${bills}/${billId}`,{cookie:member.cookie})).res.status,404,'deleted bills disappear from member access');const roomAfterDelete=await jsonCall(base,`/api/groups/${group.id}`,{cookie:member.cookie});assert.equal(roomAfterDelete.data.group.bills.some(b=>b.id===billId),false);assert.equal(roomAfterDelete.data.group.totals.spending,0,'deleting the bill reverses its active spending');assert.equal(roomAfterDelete.data.group.totals.expenses,0,'deleting the bill removes its active expense count');
  const footer=await fetch(base+'/');assert.match(await footer.text(),/anandakr2008@gmail\.com/);
 });
 

@@ -6,6 +6,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { readFile } from 'node:fs/promises';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 async function unusedPort(){const s=netServer();await new Promise(r=>s.listen(0,'127.0.0.1',r));const p=s.address().port;await new Promise(r=>s.close(r));return p}
@@ -29,7 +30,26 @@ test('Phase 1 guest identity, group permissions, invite lifecycle, and room disc
   const unauthorized=await call(base,`/api/groups/${group.id}`);assert.equal(unauthorized.res.status,401);
   const message=await call(base,`/api/groups/${group.id}/messages`,{method:'POST',cookie:member.cookie,body:{body:'Dinner at seven?'}});assert.equal(message.res.status,201);assert.equal(message.data.message.body,'Dinner at seven?');
   const room=await call(base,`/api/groups/${group.id}`,{cookie:admin.cookie});assert.equal(room.res.status,200);assert.equal(room.data.group.members.length,2);
+  const memberRoom=await call(base,`/api/groups/${group.id}`,{cookie:member.cookie});assert.equal(memberRoom.res.status,200,'ordinary members can open their group dashboard');
+  assert.equal((await call(base,`/api/groups/${group.id}/expenses`,{cookie:member.cookie})).res.status,200,'ordinary members can view group expenses');
+  assert.equal((await call(base,`/api/groups/${group.id}/bills`,{cookie:member.cookie})).res.status,200,'ordinary members can access published receipt lists');
   const rotated=await call(base,`/api/groups/${group.id}/invite`,{method:'POST',cookie:admin.cookie,body:{expires_in_days:1}});assert.equal(rotated.res.status,200);assert.notEqual(rotated.data.group.invite_code,group.invite_code);
   const oldInvite=await call(base,'/api/groups/preview',{method:'POST',cookie:admin.cookie,body:{code:group.invite_code}});assert.equal(oldInvite.res.status,404);
   const recovered=await call(base,'/api/recover',{method:'POST',body:{code:admin.data.recovery_code}});assert.equal(recovered.res.status,200);const restoredGroups=await call(base,'/api/me',{cookie:recovered.cookie});assert.equal(restoredGroups.data.groups.length,1);
+  assert.deepEqual(restoredGroups.data.deleted_groups,[]);const summary=await call(base,`/api/groups/${group.id}`,{cookie:recovered.cookie});assert.equal(summary.data.group.totals.expenses,0);assert.equal(summary.data.group.balance,0,'dashboard figures come from actual empty ledger values');
+  const helper=await call(base,'/api/identity',{method:'POST',body:{name:'Casey Co-admin',avatar:'wave'}});await call(base,'/api/groups/join',{method:'POST',cookie:helper.cookie,body:{code:rotated.data.group.invite_code}});
+  assert.equal((await call(base,`/api/groups/${group.id}`,{method:'DELETE',cookie:member.cookie,body:{}})).res.status,403,'members cannot delete groups');
+  const transfer=await call(base,`/api/groups/${group.id}/members`,{method:'PATCH',cookie:recovered.cookie,body:{user_id:member.data.user.id}});assert.equal(transfer.res.status,200);assert.equal(transfer.data.group.role,'member','ownership transfer updates the acting admin role');
+  const newAdminMe=await call(base,'/api/me',{cookie:member.cookie});assert.equal(newAdminMe.data.groups[0].role,'admin');
+  const left=await call(base,`/api/groups/${group.id}/leave`,{method:'POST',cookie:recovered.cookie,body:{}});assert.equal(left.res.status,200);assert.equal((await call(base,'/api/me',{cookie:recovered.cookie})).data.groups.length,0,'member leave removes the group from navigation');
+  const deleted=await call(base,`/api/groups/${group.id}`,{method:'DELETE',cookie:member.cookie,body:{reason:'Testing restore path'}});assert.equal(deleted.res.status,200);const withDeleted=await call(base,'/api/me',{cookie:member.cookie});assert.equal(withDeleted.data.groups.length,0);assert.equal(withDeleted.data.deleted_groups[0].id,group.id,'admins can discover groups that are restorable');
+  assert.equal((await call(base,`/api/groups/${group.id}/restore`,{method:'POST',cookie:helper.cookie,body:{}})).res.status,403,'restoration is admin-authorized');
+  const restored=await call(base,`/api/groups/${group.id}/restore`,{method:'POST',cookie:member.cookie,body:{}});assert.equal(restored.res.status,200);assert.equal((await call(base,'/api/me',{cookie:member.cookie})).data.groups[0].id,group.id,'restored group reappears in the dashboard data');
+});
+
+test('authenticated application navigation has only Dashboard and My Groups',async()=>{
+  const app=await readFile(join(root,'public','app.js'),'utf8');
+  assert.match(app,/const tabs=\[\['dashboard','Dashboard'\],\['groups','My Groups'\]\]/);
+  assert.doesNotMatch(app,/data-dashboard-tab="(?:expenses|scan|settlements|activity)"/);
+  assert.match(app,/Recent expense activity/);
 });

@@ -30,7 +30,7 @@ test('versioned expense migration preserves existing Phase 1 rows',async t=>{
   const migrated=new DatabaseSync(file,{readOnly:true});
   for(const table of ['users','groups','memberships','activity','messages'])assert.equal(migrated.prepare(`SELECT COUNT(*) n FROM ${table}`).get().n,1,`${table} row preserved`);
   assert.equal(migrated.prepare('SELECT COUNT(*) n FROM expenses').get().n,0);
-  const versions=migrated.prepare('SELECT version,name FROM schema_migrations ORDER BY version').all().map(row=>({...row}));assert.deepEqual(versions,[{version:1,name:'expense-ledger'},{version:2,name:'smart-bills'},{version:3,name:'bill-ocr-jobs'},{version:4,name:'bill-claims-payments'},{version:5,name:'ocr-labels-and-admin-allocations'},{version:6,name:'bill-selection-locks-tax-rates'},{version:7,name:'bill-receipt-metadata'}]);
+  const versions=migrated.prepare('SELECT version,name FROM schema_migrations ORDER BY version').all().map(row=>({...row}));assert.deepEqual(versions,[{version:1,name:'expense-ledger'},{version:2,name:'smart-bills'},{version:3,name:'bill-ocr-jobs'},{version:4,name:'bill-claims-payments'},{version:5,name:'ocr-labels-and-admin-allocations'},{version:6,name:'bill-selection-locks-tax-rates'},{version:7,name:'bill-receipt-metadata'},{version:8,name:'group-soft-delete'},{version:9,name:'bill-ledger-link-and-safe-delete'},{version:10,name:'backfill-published-bill-expenses'}]);
   assert.equal(migrated.prepare('SELECT COUNT(*) n FROM bills').get().n,0);
   assert.equal(migrated.prepare('SELECT COUNT(*) n FROM bill_ocr_jobs').get().n,0);
   migrated.close();
