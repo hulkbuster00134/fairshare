@@ -13,7 +13,7 @@ import {
 import { randomUUID } from 'node:crypto';
 import { uploadBill, billSnapshot, saveBill, publishBill, saveOcrResult } from './lib/bill-service.mjs';
 import { processReceipt } from './lib/ocr.mjs';
-import { initializeSelections, submitSelection, disputeSelection, selectionDashboard, setSelectionDecision, finalizeBill, reopenBill, submitPayment, decidePayment, disputePayment, billPaymentSummary, submitPaymentExplanation, respondPaymentExplanation, confirmMemberPaymentReceived, reverseMemberPaymentConfirmation } from './lib/claims.mjs';
+import { initializeSelections, submitSelection, disputeSelection, selectionDashboard, provisionalBillLiabilities, setSelectionDecision, finalizeBill, reopenBill, submitPayment, decidePayment, disputePayment, billPaymentSummary, submitPaymentExplanation, respondPaymentExplanation, confirmMemberPaymentReceived, reverseMemberPaymentConfirmation } from './lib/claims.mjs';
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const DATA_DIR = resolve(process.env.FAIRSHARE_DATA_DIR || resolve(ROOT, 'data'));
@@ -124,12 +124,19 @@ function groupSummary(groupId, userId) {
   const recent = db.prepare(`SELECT a.id,a.kind,a.detail,a.created_at,u.name,u.avatar FROM activity a LEFT JOIN users u ON u.id=a.user_id WHERE a.group_id=? ORDER BY a.created_at DESC LIMIT 12`).all(groupId);
   if(g.role!=='admin'){g.invite_code=undefined;g.invite_expires_at=undefined}
   const ledger=getGroupLedger(db,groupId);
-  const own=ledger.balances.find(row=>row.id===userId);
-  const balanceRows=g.role==='admin'?ledger.balances:ledger.balances.filter(row=>row.id===userId);
+  const netByUser=new Map(ledger.balances.map(row=>[row.id,row.netPaise]));
+  const confirmedBillTransfers=db.prepare(`SELECT p.confirmed_by AS receiver_id,p.user_id AS sender_id,SUM(p.amount_paise) AS amount_paise FROM bill_payments p JOIN bills b ON b.id=p.bill_id AND b.version=p.bill_version WHERE b.group_id=? AND b.deleted_at IS NULL AND p.status='confirmed' AND p.confirmed_by IS NOT NULL GROUP BY p.confirmed_by,p.user_id`).all(groupId);
+  for(const transfer of confirmedBillTransfers){netByUser.set(transfer.receiver_id,(netByUser.get(transfer.receiver_id)||0)-transfer.amount_paise);netByUser.set(transfer.sender_id,(netByUser.get(transfer.sender_id)||0)+transfer.amount_paise)}
+  const balances=ledger.balances.map(row=>({...row,netPaise:netByUser.get(row.id)||0}));
+  const own=balances.find(row=>row.id===userId);
+  const balanceRows=g.role==='admin'?balances:balances.filter(row=>row.id===userId);
   const recentExpenses=listGroupExpenses(db,groupId,8);
-  const bills=db.prepare(`SELECT b.id,b.status,b.restaurant_name,b.original_name,b.bill_date,b.payment_method,b.stated_total_paise,b.version,b.ocr_status,b.ocr_error,b.updated_at,(SELECT created_at FROM bill_audit a WHERE a.bill_id=b.id AND a.action='published' ORDER BY a.created_at DESC LIMIT 1) AS published_at FROM bills b WHERE b.group_id=? AND b.deleted_at IS NULL ${g.role==='admin'?'':'AND b.status IN (\'published\',\'finalized\')'} ORDER BY b.updated_at DESC LIMIT 20`).all(groupId);
-  const billCollections=g.role==='admin'?bills.filter(b=>['published','finalized'].includes(b.status)).map(b=>{const dashboard=selectionDashboard(db,b.id,b.version,members),confirmed=dashboard.selections.reduce((sum,s)=>sum+(s.payment_status?.confirmed_paise||0),0),owed=dashboard.selections.reduce((sum,s)=>sum+(s.liability?.total_paise||0),0);return {...b,collected_paise:confirmed,outstanding_paise:Math.max(0,owed-confirmed),selections:dashboard.selections.map(s=>({...s,item_subtotal_paise:s.claims.reduce((sum,c)=>sum+c.amount_paise,0),payment_status:s.payment_status?.status||'not_paid'}))}}):undefined;
-  const collection= g.role==='admin'?db.prepare(`SELECT COALESCE((SELECT SUM(p.amount_paise) FROM bill_payments p JOIN bills b ON b.id=p.bill_id AND b.version=p.bill_version WHERE b.group_id=? AND b.deleted_at IS NULL AND p.status='confirmed'),0) collected,COALESCE((SELECT SUM(l.total_paise) FROM bill_liabilities l JOIN bills b ON b.id=l.bill_id AND b.version=l.bill_version WHERE b.group_id=? AND b.deleted_at IS NULL),0) owed`).get(groupId,groupId):null;
+  const bills=db.prepare(`SELECT b.id,b.uploaded_by AS payer_id,b.status,b.restaurant_name,b.original_name,b.bill_date,b.payment_method,b.stated_total_paise,b.version,b.ocr_status,b.ocr_error,b.updated_at,(SELECT created_at FROM bill_audit a WHERE a.bill_id=b.id AND a.action='published' ORDER BY a.created_at DESC LIMIT 1) AS published_at FROM bills b WHERE b.group_id=? AND b.deleted_at IS NULL ${g.role==='admin'?'':'AND b.status IN (\'published\',\'finalized\')'} ORDER BY b.updated_at DESC LIMIT 20`).all(groupId);
+  const billCollections=g.role==='admin'?bills.filter(b=>['published','finalized'].includes(b.status)).map(b=>{
+    const dashboard=selectionDashboard(db,b.id,b.version,members),finalized=b.status==='finalized',confirmed=dashboard.selections.reduce((sum,s)=>sum+(s.payment_status?.confirmed_paise||0),0),owed=dashboard.selections.filter(s=>s.user_id!==b.payer_id).reduce((sum,s)=>sum+(s.liability?.total_paise||0),0),billItems=finalized?[]:db.prepare('SELECT item_type,amount_paise,tax_included FROM bill_items WHERE bill_id=? AND version=?').all(b.id,b.version),estimates=finalized?new Map():provisionalBillLiabilities(billItems,dashboard.selections);
+    return {...b,finalized,collected_paise:confirmed,outstanding_paise:finalized?Math.max(0,owed-confirmed):null,provisional_unclaimed_paise:dashboard.unclaimed.reduce((sum,i)=>sum+i.unclaimed_paise,0),awaiting_selections:dashboard.selections.filter(s=>s.status==='awaiting').length,selections:dashboard.selections.map(s=>({...s,item_subtotal_paise:s.liability?.food_paise??s.claims.reduce((sum,c)=>sum+c.amount_paise,0),provisional_liability:finalized?null:estimates.get(s.user_id)??null,payment_status:s.payment_status?.status||'not_paid'}))};
+  }):undefined;
+  const collection= g.role==='admin'?db.prepare(`SELECT COALESCE((SELECT SUM(p.amount_paise) FROM bill_payments p JOIN bills b ON b.id=p.bill_id AND b.version=p.bill_version WHERE b.group_id=? AND b.deleted_at IS NULL AND p.status='confirmed'),0) collected,COALESCE((SELECT SUM(l.total_paise) FROM bill_liabilities l JOIN bills b ON b.id=l.bill_id AND b.version=l.bill_version WHERE b.group_id=? AND b.deleted_at IS NULL AND l.user_id<>b.uploaded_by),0) owed`).get(groupId,groupId):null;
   return { ...g, member_count: members.length, members, recent,
     totals:{spending:ledger.totalPaise,expenses:ledger.expenseCount,allocated:ledger.totalAllocatedPaise,pending:ledger.pendingAllocationPaise,incomplete:ledger.incompleteCount},
     balance:own?.netPaise||0,owes_paise:Math.max(0,-(own?.netPaise||0)),receives_paise:Math.max(0,own?.netPaise||0),
